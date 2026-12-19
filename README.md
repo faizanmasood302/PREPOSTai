@@ -1,6 +1,6 @@
 # PREPOST project documentation v2.1
 
-_Last updated 19 Dec 2026. The diagrams and timeline chart are in the [live document](https://claude.ai/artifact/3XJLEvXz7WPRyo2RiPZjP9); this README shows their captions._
+_Last updated 19 Dec 2026. Diagrams are drawn in Mermaid, which GitHub renders. The editable source document is [here](https://claude.ai/artifact/3XJLEvXz7WPRyo2RiPZjP9)._
 
 PREPOST checks a short video before it is posted and returns a finished, trimmed and captioned version with the fixes ready to use. This document is the single reference for what is built, how, and how the project is run.
 
@@ -302,6 +302,45 @@ PREPOST is a web app plus one queue-fed video worker. Code measures the video an
 
 ### 7.3 Building blocks
 
+```mermaid
+flowchart TB
+    owner["Business owner<br/><small>phone browser (PWA), uploads drafts</small>"]
+    web["Web app<br/><small>Next.js PWA on Vercel<br/>credits, consent, API</small>"]
+    mor["Merchant of record<br/><small>checkout, webhooks, credit grants</small>"]
+    owner <--> web
+    web <--> mor
+
+    subgraph supabase["Supabase (managed platform)"]
+        direction LR
+        auth["Auth<br/><small>Google, email code</small>"]
+        pg["Postgres + RLS<br/><small>versions, outcomes</small>"]
+        storage["Storage<br/><small>drafts, fixed files</small>"]
+        queues["Queues (pgmq)<br/><small>review jobs, retries</small>"]
+    end
+    web -- "rows, signed URLs, jobs" --> supabase
+
+    subgraph worker["Video worker (Python container, scales out)"]
+        direction LR
+        measure["Measure<br/><small>FFmpeg, scenes, OCR, speech</small>"]
+        observe["Observe<br/><small>Gemini call: facts, answers</small>"]
+        score["Score<br/><small>code: total, verdict, fixes</small>"]
+        write["Write<br/><small>Gemini call: hooks, caption</small>"]
+        render["Render<br/><small>FFmpeg: trim, burn captions</small>"]
+        measure --> observe --> score --> write --> render
+    end
+    queues -- job --> worker
+    worker -- "results, fixed file" --> storage
+
+    stt["Speech-to-text API<br/><small>words with timestamps</small>"]
+    gemini["Gemini 3.8 Flash API<br/><small>paid tier, via gateway</small>"]
+    measure --> stt
+    observe --> gemini
+    write --> gemini
+
+    classDef main fill:#d97757,fill-opacity:0.15,stroke:#d97757,stroke-width:2px
+    class score main
+```
+
 *Diagram: Code decides; AI models only describe and write (building blocks · web app, Supabase, worker stages, external APIs)*
 
 Drafts go straight from the phone to storage through a signed URL. The web app only checks credits and consent and queues the job. The worker writes results and the fixed file back, and they reach the phone over realtime.
@@ -319,11 +358,63 @@ Drafts go straight from the phone to storage through a signed URL. The web app o
 
 ### 7.4 Runtime view: a standard review
 
+```mermaid
+sequenceDiagram
+    autonumber
+    participant O as Owner
+    participant W as Web app
+    participant D as Database
+    participant S as Storage
+    participant Q as Queue
+    participant K as Worker
+    participant G as Gemini
+    O->>W: request upload
+    W-->>O: signed URL
+    O->>S: upload draft
+    O->>W: analyze
+    W->>D: check cache key
+    W->>Q: reserve, enqueue
+    Q->>K: deliver job
+    K->>S: fetch draft
+    K->>K: measure (code)
+    K->>G: observe + judge
+    K->>K: score, verdict
+    K->>G: write copy
+    K->>S: save fixed file
+    K->>D: save results
+    D-->>O: result ready
+```
+
 *Diagram: Uploads skip the web app; the worker does all the slow work (standard review · 15 messages from upload to result)*
 
 If the cache key (file hash, platform, brand language, rubric, prompt, model and processing versions) matches a stored result in the same workspace, the web app returns it at step 5 and nothing is queued. The worker measures the video before the first Gemini call, and code computes the score and verdict between the two model calls. The result reaches the phone through realtime.
 
 ### 7.5 Job states
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Queued
+    Queued --> Completed: cached (same file)
+    state "Processing stages" as Processing {
+        direction LR
+        Measuring --> Observing
+        Observing --> Scoring
+        Scoring --> Writing
+        Writing --> Rendering
+    }
+    Queued --> Measuring
+    Rendering --> Completed
+    Queued --> Rejected: unsafe content
+    Processing --> Retrying: any stage error
+    Retrying --> Processing: resume at failed stage
+    Retrying --> Failed: 3rd failure
+    Retrying: Retrying (backoff, 3 tries)
+    Failed: Failed (credit refunded, owner told why)
+    Completed --> [*]
+    Rejected --> [*]
+    Failed --> [*]
+```
 
 *Diagram: Failed stages retry where they stopped; a third failure refunds the credit (job states · 6 processing stages, retry, fail, reject, cache)*
 
@@ -380,6 +471,113 @@ Weights stay fixed until there are at least 200 logged outcomes. They are then r
 Video costs about [70 tokens per frame plus 25 per second of audio](https://ai.google.dev/gemini-api/docs/media-resolution?hl=en) at Gemini’s default resolution, so a 60 s draft is about 5,700 input tokens before the prompt. Thinking tokens are billed as output, so each call sets a thinking budget through the SDK’s `thinking_config`. Responses are requested as JSON with `response_json_schema` and validated before scoring ([google-genai SDK](https://github.com/googleapis/python-genai)). Only paid API tiers are used, so customer videos are not used to train provider models. A gateway makes switching providers easy, but it doesn’t guarantee a working alternative. That is why Astra is wired in as a tested fallback, and intake pauses with a notice if both are unavailable.
 
 ### 7.8 Data model
+
+```mermaid
+erDiagram
+    workspaces ||--o{ members : has
+    workspaces ||--o{ credit_ledger : records
+    workspaces ||--o{ brands : owns
+    brands ||--o{ videos : has
+    videos ||--o{ videos : "parent_version_id"
+    videos ||--|| consents : "1-1"
+    videos ||--o{ jobs : runs
+    videos ||--o{ analyses : gets
+    videos ||--o{ outcomes : logs
+    jobs ||--o{ credit_ledger : "holds credit"
+    analyses ||--o{ fixes : lists
+    analyses ||--o{ renders : produces
+
+    workspaces {
+        uuid id PK
+        text name
+        text plan
+        int credits_balance
+    }
+    members {
+        uuid workspace_id FK
+        uuid user_id FK
+        text role "owner, editor, viewer"
+        timestamptz created_at
+    }
+    credit_ledger {
+        uuid workspace_id FK
+        uuid job_id FK
+        int delta
+        text reason
+        text status "held, charged, freed"
+    }
+    brands {
+        uuid id PK
+        uuid workspace_id FK
+        text niche
+        text language_mix
+        text_array platforms
+    }
+    videos {
+        uuid id PK
+        uuid brand_id FK
+        uuid parent_version_id FK "new in v2"
+        text sha256
+        numeric duration_s
+        text platform
+        text status
+        timestamptz retain_until "new in v2"
+    }
+    consents {
+        uuid id PK
+        uuid video_id FK
+        uuid uploader_id
+        timestamptz confirmed_at
+        text consent_text_version
+    }
+    outcomes {
+        uuid id PK
+        uuid video_id FK
+        timestamptz posted_at
+        int views_7d
+        int dms "new in v2"
+        int calls "new in v2"
+        int bookings "new in v2"
+        text source "manual"
+    }
+    jobs {
+        uuid id PK
+        uuid video_id FK
+        text stage
+        int attempts
+        text error
+        numeric cost_usd
+    }
+    analyses {
+        uuid id PK
+        uuid video_id FK
+        text rubric_version
+        text model_ids
+        jsonb measurements
+        jsonb observations
+        jsonb answers
+        numeric score
+        text verdict "new in v2"
+    }
+    fixes {
+        uuid id PK
+        uuid analysis_id FK
+        text criterion
+        numeric timestamp_s
+        text problem
+        text fix
+        int rank
+        bool applied "new in v2"
+        timestamptz applied_at "new in v2"
+    }
+    renders {
+        uuid id PK
+        uuid analysis_id FK
+        text kind "trim or captions"
+        text storage_path
+        numeric duration_s
+    }
+```
 
 *Diagram: v2 links each draft to its fixed version, applied fixes and enquiries (data model · 11 tables, 6 changed or new in v2)*
 
@@ -677,6 +875,26 @@ Start with these four agents. Add another only when the existing ones get at lea
 |  | **Build total (packages 2–8)** | **42.5** |
 
 ### 10.6 Schedule and gates
+
+```mermaid
+gantt
+    title PREPOST plan, 21 Dec 2026 to 28 Feb 2027 (diamonds are go/no-go gates)
+    dateFormat YYYY-MM-DD
+    axisFormat %b %d
+    section Validate
+    Concierge test (weeks 1-2)        :active, concierge, 2026-12-21, 2027-01-03
+    Gate A - at least 5 pay, 5 post   :crit, milestone, gatea, 2027-01-03, 0d
+    section Build
+    Bake-off and foundation           :eval, 2027-01-04, 2027-01-10
+    M2 - verdicts agree at least 80%  :milestone, m2, 2027-01-10, 0d
+    Core loop build                   :core, 2027-01-11, 2027-01-31
+    section Pilot
+    Pilot on the product              :pilot, 2027-02-01, 2027-02-07
+    Gate B - at least 40% repeat use  :milestone, gateb, 2027-02-07, 0d
+    section Launch
+    Billing, hardening, launch prep   :money, 2027-02-08, 2027-02-28
+    Gate C - 10 paying, launch        :milestone, gatec, 2027-02-28, 0d
+```
 
 *Chart: Two weeks of paid hand reviews come before any product code (10-week schedule · 5 phases, 4 gates)*
 
